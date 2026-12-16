@@ -8781,8 +8781,11 @@ function tryShareBackupFile(f){
   }else{ toast("📁 共有しました"); }
   return true;
 }
+var backupBusy=false;
 function backupToFile(){
   if(!S)return;
+  if(backupBusy)return; /* 連打で共有シートや保存モーダルが重ならないように */
+  backupBusy=true; setTimeout(function(){ backupBusy=false; },1500);
   /* 組み立て→共有シート（または保存モーダル）までを、タップの処理の
      中で同期的に終わらせる。以前は永続化リクエストと IndexedDB 読み
      込みを先に挟んでいたため、iOS Safari が「タップ直後の呼び出しで
@@ -8798,31 +8801,58 @@ function backupToFile(){
 }
 function importFullBackupFromFile(file){
   if(!file)return;
+  /* 大きすぎるファイルは読む前に止める。バックアップ本体は全枠でも
+     数MBに収まるため、それを超えるものは選び間違い（写真やZIP等）で、
+     そのまま読み込むと端末のメモリを圧迫して画面が固まったように
+     なることがあった */
+  if(file.size&&file.size>8*1024*1024){ toast("ファイルが大きすぎます。バックアップのファイルを選んでください"); return; }
+  toast("📂 ファイルを読み込んでいます…");
   var reader=new FileReader();
+  var settled=false;
+  /* 読み込みが終わらない（クラウド上のファイルの取得待ち等）場合に
+     備えた見切り：無反応のままにせず、失敗として知らせる */
+  var watchdog=setTimeout(function(){ if(settled)return; settled=true; toast("ファイルを読み込めませんでした（時間切れ）"); },20000);
   reader.onload=function(){
-    var env=null;
-    try{ env=JSON.parse(String(reader.result||"")); }catch(e){}
-    if(!env||env.app!=="simaenaga-save"||env.kind!=="full-backup"||!Array.isArray(env.slots)||!env.slots.length){
-      toast("かんたんバックアップのファイルではありません"); return;
-    }
-    var okSlots=env.slots.filter(function(sl){ return sl&&typeof sl.id==="string"&&sl.id&&validSave(sl.data); });
-    if(!okSlots.length){ toast("バックアップの中にセーブが見つかりませんでした"); return; }
-    var when=""; try{ if(env.exportedAt)when=new Date(env.exportedAt).toLocaleString("ja-JP"); }catch(e){}
-    slotConfirm("🗂 バックアップからもどす",
-      "いまのセーブ枠はすべて、バックアップの内容（"+okSlots.length+"枠"+(when?(" ／ "+esc(when)+" に保存"):"")+"）で上書きされます。よろしいですか？",
-      "もどす",
-      function(){ restoreFullBackup(env,okSlots); });
+    if(settled)return; settled=true; clearTimeout(watchdog);
+    var text=String(reader.result||"");
+    /* 解析と確認画面の表示はタップ処理から切り離し、次のフレームで
+       行う（大きなJSONでも、押した瞬間に画面が止まって見えないように） */
+    setTimeout(function(){
+      var env=null;
+      try{ env=JSON.parse(text); }catch(e){}
+      if(!env||env.app!=="simaenaga-save"||env.kind!=="full-backup"||!Array.isArray(env.slots)||!env.slots.length){
+        toast("かんたんバックアップのファイルではありません"); return;
+      }
+      var okSlots=env.slots.filter(function(sl){ return sl&&typeof sl.id==="string"&&sl.id&&validSave(sl.data); });
+      if(!okSlots.length){ toast("バックアップの中にセーブが見つかりませんでした"); return; }
+      var when=""; try{ if(env.exportedAt)when=new Date(env.exportedAt).toLocaleString("ja-JP"); }catch(e){}
+      slotConfirm("🗂 バックアップからもどす",
+        "いまのセーブ枠はすべて、バックアップの内容（"+okSlots.length+"枠"+(when?(" ／ "+esc(when)+" に保存"):"")+"）で上書きされます。よろしいですか？",
+        "もどす",
+        function(){ restoreFullBackup(env,okSlots); });
+    },30);
   };
-  reader.onerror=function(){ toast("ファイルを読み込めませんでした"); };
-  reader.readAsText(file);
+  reader.onerror=function(){ if(settled)return; settled=true; clearTimeout(watchdog); toast("ファイルを読み込めませんでした"); };
+  try{ reader.readAsText(file); }
+  catch(e){ settled=true; clearTimeout(watchdog); toast("ファイルを読み込めませんでした"); }
 }
+var restoreBusy=false;
 function restoreFullBackup(env,okSlots){
+  if(restoreBusy)return; restoreBusy=true;
+  /* 最初に枠切り替え中フラグを立てる：この後の IndexedDB 完了待ちの間も、
+     pagehide 等の自動保存が旧状態を復元先へ書き戻さないようにする */
+  slotSwitching=true;
   /* いまある枠のデータを両ストアから消してから、バックアップの枠を書き込む。
+     localStorage は同期で入れ替わる。IndexedDB は消去・書き込みの完了を
+     待ってから再読み込みする（以前は350ms固定で再読み込みしていたため、
+     端末が遅いと書き込みの途中で再読み込みが割り込み、IndexedDB 側だけ
+     古い／欠けた状態になって固まったように見えることがあった）。
      書き込み後は枠切り替えと同じく再読み込みで読み直す（読み込み経路の
-     競合ガード・自動復旧をそのまま使う）。slotSwitching を立てて、
-     再読み込み時の自動保存が復元したデータを上書きしないようにする */
-  slotMeta.slots.forEach(function(sl){ clearSlotData(sl.id); });
-  okSlots.forEach(function(sl){ clearSlotData(sl.id); });
+     競合ガード・自動復旧をそのまま使う） */
+  var allIds={};
+  slotMeta.slots.forEach(function(sl){ allIds[sl.id]=1; });
+  okSlots.forEach(function(sl){ allIds[sl.id]=1; });
+  Object.keys(allIds).forEach(function(id){ clearSlotData(id); });
   var newMeta=null;
   if(env.meta&&Array.isArray(env.meta.slots)){
     var ms=env.meta.slots.filter(function(s2){ return s2&&typeof s2.id==="string"&&s2.id&&okSlots.some(function(o){ return o.id===s2.id; }); });
@@ -8831,18 +8861,31 @@ function restoreFullBackup(env,okSlots){
   if(!newMeta)newMeta={active:okSlots[0].id,slots:okSlots.map(function(sl){ return {id:sl.id,name:(typeof sl.name==="string"&&sl.name)?sl.name:"セーブ",createdAt:Date.now()}; })};
   if(!newMeta.slots.some(function(s2){ return s2.id===newMeta.active; }))newMeta.active=newMeta.slots[0].id;
   slotMeta=newMeta; currentSlotId=newMeta.active;
-  slotSwitching=true;
+  var stamps={};
   okSlots.forEach(function(sl){
-    var ts=sl.ts||Date.now();
+    var ts=sl.ts||Date.now(); stamps[sl.id]=ts;
     var data=sl.data;
     if("relayDone" in data)delete data.relayDone; /* 廃止したお仕事リレーの記録は読み込まない（applyImportedSave と同じ扱い） */
     if(data.incident)data.incident=null; /* 事件は廃止：進行中だった事件は無事に戻ったものとして解消する */
     try{ localStorage.setItem(slotLsKey(sl.id),JSON.stringify(data)); localStorage.setItem(slotLsKey(sl.id)+"-ts",String(ts)); }catch(e){}
-    idbSetKey(slotIdbKey(sl.id),{ts:ts,data:data});
   });
   slotMetaSave();
   toast("📂 バックアップからもどしました");
-  setTimeout(function(){ location.reload(); },350);
+  /* IndexedDB 側の消去→書き込みがすべて終わってから再読み込みする。
+     IndexedDB が応答しない環境でも、localStorage には復元済みなので
+     3秒で見切って再読み込みする（起動時の読み込みが localStorage から
+     読み直す）。clearSlotData が発火した通常の消去と重なっても無害 */
+  var jobs=[];
+  Object.keys(allIds).forEach(function(id){
+    jobs.push(idbDeleteKeyWait(slotIdbKey(id)));
+    slotBkKeys(id).forEach(function(k){ jobs.push(idbDeleteKeyWait(k)); });
+  });
+  okSlots.forEach(function(sl){ jobs.push(idbSetKeyWait(slotIdbKey(sl.id),{ts:stamps[sl.id],data:sl.data})); });
+  jobs.push(idbSetKeyWait(SLOT_META_IDB,{ts:Date.now(),data:slotMeta}));
+  var reloaded=false;
+  function go(){ if(reloaded)return; reloaded=true; location.reload(); }
+  Promise.all(jobs).then(go,go);
+  setTimeout(go,3000);
 }
 
 
@@ -8940,6 +8983,47 @@ function idbDeleteKey(key){
     if(!db)return;
     try{ db.transaction(IDB_STORE,"readwrite").objectStore(IDB_STORE).delete(key); }catch(e){}
   });
+}
+/* 復元専用：IndexedDB への書き込み／消去の「完了」を返す版。
+   復元は書き込みの直後にページを再読み込みするため、通常の idbSetKey の
+   ような投げっぱなしだと、端末が遅い時に再読み込みが書き込みを中断し、
+   IndexedDB 側だけ古い／欠けた状態で固まったように見えることがあった。
+   トランザクションの完了（または失敗・3秒の見切り）まで待ってから
+   再読み込みすることで、両ストアとも復元済みの状態で起動し直せる。
+   idbWriteHold の保留ルールは通常保存と同じく尊重する（その場合は
+   localStorage 側の復元だけで進み、起動時の読み込みが追いつく）。 */
+function idbSetKeyWait(key,rec){
+  if(idbWriteHold)return Promise.resolve(false);
+  return idbOpen().then(function(db){
+    if(!db)return false;
+    return new Promise(function(res){
+      var done=false; function fin(v){ if(done)return; done=true; res(v); }
+      setTimeout(function(){ fin(false); },3000);
+      try{
+        var tx=db.transaction(IDB_STORE,"readwrite");
+        tx.objectStore(IDB_STORE).put(rec,key);
+        tx.oncomplete=function(){ fin(true); };
+        tx.onerror=function(){ fin(false); };
+        tx.onabort=function(){ fin(false); };
+      }catch(e){ fin(false); }
+    });
+  }).catch(function(){ return false; });
+}
+function idbDeleteKeyWait(key){
+  return idbOpen().then(function(db){
+    if(!db)return false;
+    return new Promise(function(res){
+      var done=false; function fin(v){ if(done)return; done=true; res(v); }
+      setTimeout(function(){ fin(false); },3000);
+      try{
+        var tx=db.transaction(IDB_STORE,"readwrite");
+        tx.objectStore(IDB_STORE).delete(key);
+        tx.oncomplete=function(){ fin(true); };
+        tx.onerror=function(){ fin(false); };
+        tx.onabort=function(){ fin(false); };
+      }catch(e){ fin(false); }
+    });
+  }).catch(function(){ return false; });
 }
 function idbGet(){ return idbGetKey(curIdbKey()); }
 function idbSet(rec){ idbSetKey(curIdbKey(),rec); }
