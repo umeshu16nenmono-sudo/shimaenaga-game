@@ -8734,9 +8734,8 @@ function importSaveFromFile(file){
    全枠のセーブ本体と枠メタ（枠名・選択中枠）を1つの JSON にまとめ、
    対応環境では共有シートのファイル共有で「ファイルに保存」へ渡し、
    使えない環境では従来のダウンロード経路（saveFileDownload）へ落とす。
-   復元は全枠をバックアップ時点の状態へ戻し、ページを読み込み直して
-   通常の読み込み経路（競合ガード・自動復旧）を通す。単一枠の旧ファイルも
-   この入口から読み込める（いまの枠へ復元）。 */
+   復元は restoreFullBackup（全枠を上書きして再読み込み）。枠ごとの
+   ファイル保存・復元は、これと重なるため設定画面から廃止した。 */
 function buildFullBackup(){
   /* 同期で組み立てる（Promise を返さない）。以前は他枠のデータを
      IndexedDB から非同期で読みに行っており、(1) 埋め込み表示など
@@ -8797,112 +8796,56 @@ function backupToFile(){
   if(!shared)saveFileDownload(f);
   requestPersistStorage(); /* 永続化リクエストは共有の後（先に呼ぶと共有がタップから離れてしまう） */
 }
-function parseFullBackupText(text){
-  var t=String(text==null?"":text).replace(/^\s+|\s+$/g,"");
-  if(!t||t.charAt(0)!=="{")return null;
-  var env=null;
-  try{ env=JSON.parse(t); }catch(e){ return null; }
-  if(!env||env.app!=="simaenaga-save")return null;
-  if(!(env.kind==="full-backup"||env.ver>=3))return null;
-  if(!env.meta||!Array.isArray(env.meta.slots)||!Array.isArray(env.slots))return null;
-  var entries=[], seen={};
-  for(var i=0;i<env.slots.length;i++){ var e=env.slots[i];
-    if(!e||typeof e.id!=="string"||!e.id||seen[e.id])continue;
-    if(!validSave(e.data))continue;
-    seen[e.id]=1;
-    entries.push({id:e.id,ts:(typeof e.ts==="number"?e.ts:Date.now()),data:e.data});
-  }
-  if(!entries.length)return null;
-  var metaSlots=[];
-  env.meta.slots.forEach(function(s){
-    if(s&&typeof s.id==="string"&&seen[s.id])metaSlots.push({id:s.id,name:(typeof s.name==="string"&&s.name)?s.name.slice(0,20):"セーブ",createdAt:(typeof s.createdAt==="number"?s.createdAt:Date.now())});
-  });
-  entries.forEach(function(e){ if(!metaSlots.some(function(s){ return s.id===e.id; }))metaSlots.push({id:e.id,name:"セーブ",createdAt:Date.now()}); });
-  if(!metaSlots.length)return null;
-  var active=(typeof env.meta.active==="string"&&seen[env.meta.active])?env.meta.active:metaSlots[0].id;
-  return {meta:{active:active,slots:metaSlots},slots:entries};
-}
-/* IndexedDB への書き込み／削除の「完了」を待てる版（復元用）。
-   完了を待たずに再読み込みすると、読み込み側の競合判定（新しい方を採用）で
-   復元前のレコードが勝ってしまうことがあるため、復元ではこちらを使う */
-function idbPutKeyWait(key,rec){
-  return idbOpen().then(function(db){
-    if(!db)return;
-    return new Promise(function(res){
-      try{ var tx=db.transaction(IDB_STORE,"readwrite"); tx.objectStore(IDB_STORE).put(rec,key);
-        tx.oncomplete=function(){ res(); }; tx.onerror=function(){ res(); }; tx.onabort=function(){ res(); };
-      }catch(e){ res(); }
-    });
-  }).catch(function(){});
-}
-function idbDelKeyWait(key){
-  return idbOpen().then(function(db){
-    if(!db)return;
-    return new Promise(function(res){
-      try{ var tx=db.transaction(IDB_STORE,"readwrite"); tx.objectStore(IDB_STORE).delete(key);
-        tx.oncomplete=function(){ res(); }; tx.onerror=function(){ res(); }; tx.onabort=function(){ res(); };
-      }catch(e){ res(); }
-    });
-  }).catch(function(){});
-}
-function applyFullBackup(full){
-  var keep={}; full.slots.forEach(function(e){ keep[e.id]=1; });
-  var restoreTs=Date.now();
-  /* 復元レコードの ts が現行レコード（localStorage／IndexedDB の両方）を
-     必ず上回るよう、先に現行 ts を集めてから書き込む */
-  var baseJobs=full.slots.map(function(e){
-    var lsTs=0;
-    try{ lsTs=parseInt(localStorage.getItem(slotLsKey(e.id)+"-ts")||"0",10)||0; }catch(err){}
-    return idbGetKey(slotIdbKey(e.id)).then(function(rec){ return Math.max(lsTs,(rec&&rec.ts)||0); }).catch(function(){ return lsTs; });
-  });
-  Promise.all(baseJobs).then(function(bases){
-    var baseMap={}; full.slots.forEach(function(e,i){ baseMap[e.id]=bases[i]||0; });
-    applyFullBackupWrite(full,keep,restoreTs,baseMap);
-  });
-}
-function applyFullBackupWrite(full,keep,restoreTs,baseMap){
-  var jobs=[];
-  /* バックアップに無い枠は残さない（バックアップ時点の状態へ丸ごと戻す）。
-     localStorage 側は同期で消し、IndexedDB 側の消去完了は下で待つ */
-  slotMeta.slots.slice().forEach(function(sl){
-    if(keep[sl.id])return;
-    try{ var lk=slotLsKey(sl.id); localStorage.removeItem(lk); localStorage.removeItem(lk+"-ts"); localStorage.removeItem(lk+"-bk0"); }catch(e){}
-    jobs.push(idbDelKeyWait(slotIdbKey(sl.id)));
-    slotBkKeys(sl.id).forEach(function(k){ jobs.push(idbDelKeyWait(k)); });
-  });
-  full.slots.forEach(function(e){
-    /* ts は現行レコードより必ず新しくする：再読み込み時の競合判定
-       （新しい方を採用）で復元データが必ず勝つようにする */
-    var ts=Math.max(e.ts||0,restoreTs,(baseMap[e.id]||0)+1);
-    try{ localStorage.setItem(slotLsKey(e.id),JSON.stringify(e.data)); localStorage.setItem(slotLsKey(e.id)+"-ts",String(ts)); }catch(err){}
-    jobs.push(idbPutKeyWait(slotIdbKey(e.id),{ts:ts,data:e.data}));
-  });
-  slotMeta=full.meta; currentSlotId=full.meta.active; slotMetaSave();
-  jobs.push(idbPutKeyWait(SLOT_META_IDB,{ts:restoreTs,data:slotMeta}));
-  slotSwitching=true; /* 再読み込み時の自動保存で復元直後の状態を上書きしない */
-  Promise.all(jobs).then(function(){ location.reload(); });
-  /* 念のための上限：IndexedDB が応答しない環境でも復元を止めない
-     （localStorage 側は同期で書き込み済み） */
-  setTimeout(function(){ location.reload(); },4000);
-}
-function importBackupFromFile(file){
+function importFullBackupFromFile(file){
   if(!file)return;
-  requestPersistStorage();
   var reader=new FileReader();
   reader.onload=function(){
-    var text=String(reader.result||"");
-    var full=parseFullBackupText(text);
-    if(full){
-      slotConfirm("📂 ファイルからもどす","バックアップの内容で、すべてのセーブ枠をもどします。いまのデータは上書きされます。","もどす",function(){ applyFullBackup(full); });
-      return;
+    var env=null;
+    try{ env=JSON.parse(String(reader.result||"")); }catch(e){}
+    if(!env||env.app!=="simaenaga-save"||env.kind!=="full-backup"||!Array.isArray(env.slots)||!env.slots.length){
+      toast("かんたんバックアップのファイルではありません"); return;
     }
-    try{ var obj=parseSaveText(text);
-      slotConfirm("📂 ファイルからもどす","このファイルの内容を、いまの枠「"+esc(slotName(currentSlotId))+"」へもどします。いまのデータは上書きされます。","もどす",function(){ applyImportedSave(obj); toast("📂 ファイルから読み込みました！"); });
-    }catch(e){ toast("ファイルが正しくありません"); }
+    var okSlots=env.slots.filter(function(sl){ return sl&&typeof sl.id==="string"&&sl.id&&validSave(sl.data); });
+    if(!okSlots.length){ toast("バックアップの中にセーブが見つかりませんでした"); return; }
+    var when=""; try{ if(env.exportedAt)when=new Date(env.exportedAt).toLocaleString("ja-JP"); }catch(e){}
+    slotConfirm("🗂 バックアップからもどす",
+      "いまのセーブ枠はすべて、バックアップの内容（"+okSlots.length+"枠"+(when?(" ／ "+esc(when)+" に保存"):"")+"）で上書きされます。よろしいですか？",
+      "もどす",
+      function(){ restoreFullBackup(env,okSlots); });
   };
   reader.onerror=function(){ toast("ファイルを読み込めませんでした"); };
   reader.readAsText(file);
 }
+function restoreFullBackup(env,okSlots){
+  /* いまある枠のデータを両ストアから消してから、バックアップの枠を書き込む。
+     書き込み後は枠切り替えと同じく再読み込みで読み直す（読み込み経路の
+     競合ガード・自動復旧をそのまま使う）。slotSwitching を立てて、
+     再読み込み時の自動保存が復元したデータを上書きしないようにする */
+  slotMeta.slots.forEach(function(sl){ clearSlotData(sl.id); });
+  okSlots.forEach(function(sl){ clearSlotData(sl.id); });
+  var newMeta=null;
+  if(env.meta&&Array.isArray(env.meta.slots)){
+    var ms=env.meta.slots.filter(function(s2){ return s2&&typeof s2.id==="string"&&s2.id&&okSlots.some(function(o){ return o.id===s2.id; }); });
+    if(ms.length===okSlots.length)newMeta={active:env.meta.active,slots:ms.map(function(s2){ return {id:s2.id,name:(typeof s2.name==="string"&&s2.name)?s2.name:"セーブ",createdAt:s2.createdAt||Date.now()}; })};
+  }
+  if(!newMeta)newMeta={active:okSlots[0].id,slots:okSlots.map(function(sl){ return {id:sl.id,name:(typeof sl.name==="string"&&sl.name)?sl.name:"セーブ",createdAt:Date.now()}; })};
+  if(!newMeta.slots.some(function(s2){ return s2.id===newMeta.active; }))newMeta.active=newMeta.slots[0].id;
+  slotMeta=newMeta; currentSlotId=newMeta.active;
+  slotSwitching=true;
+  okSlots.forEach(function(sl){
+    var ts=sl.ts||Date.now();
+    var data=sl.data;
+    if("relayDone" in data)delete data.relayDone; /* 廃止したお仕事リレーの記録は読み込まない（applyImportedSave と同じ扱い） */
+    if(data.incident)data.incident=null; /* 事件は廃止：進行中だった事件は無事に戻ったものとして解消する */
+    try{ localStorage.setItem(slotLsKey(sl.id),JSON.stringify(data)); localStorage.setItem(slotLsKey(sl.id)+"-ts",String(ts)); }catch(e){}
+    idbSetKey(slotIdbKey(sl.id),{ts:ts,data:data});
+  });
+  slotMetaSave();
+  toast("📂 バックアップからもどしました");
+  setTimeout(function(){ location.reload(); },350);
+}
+
+
 /* ===== 枠の操作（作成・切り替え・名前・削除） =====
    切り替えは「現行枠を保存 → メタ更新 → ページ再読み込み」で行い、
    読み込み経路（競合ガード・バックアップ復旧）をそのまま再利用する。
@@ -27700,6 +27643,10 @@ function showSettings(){
   for(var ag=6;ag<=18;ag++){ ageChips+="<button class='btn"+(S.playerAge===ag?"":" ghost")+"' data-age-set='"+ag+"'>"+ag+(ag===18?"さい〜":"さい")+"</button>"; }
   openModal("<h3>⚙️ 森の道具箱</h3>"+
   "<p class='small'>発見："+discCount()+"種 ／ 手記："+S.notes.length+"種 ／ 長老の手記："+(S.elderNotes?S.elderNotes.length:0)+"種 ／ 森の称号："+(titles.join("・")||"なし")+"</p>"+
+  "<h4>🗂 かんたんバックアップ（全セーブ枠）</h4>"+
+  "<div class='btnrow'><button class='btn' id='set-bk-export' style='flex:1;min-height:56px;font-size:16px'>💾 ファイルにバックアップ</button></div>"+
+  "<div class='btnrow'><label class='btn ghost' for='set-bk-file' style='flex:1'>📂 ファイルからもどす</label><input type='file' id='set-bk-file' accept='.json,application/json' style='display:none'></div>"+
+  "<p class='small'>全セーブ枠を1つのファイルにまとめて保存します。別の端末へ移す時や、データが消えた時は、そのファイルからまるごと戻せます</p>"+
   "<h4>🗂 セーブ枠</h4>"+slotRows+
   "<div class='btnrow'><button class='btn' id='set-slot-new'>＋ 新しいセーブ枠を作る</button></div>"+
   "<p class='small'>枠ごとに進み具合を別々に保存できます（最大"+SLOT_MAX+"枠）。切り替えると、いまの枠は自動で保存されてから切り替わります。</p>"+
@@ -27708,13 +27655,7 @@ function showSettings(){
   "<p class='small' id='set-code-len'></p>"+
   "<textarea id='set-code' rows='5' placeholder='ここにコードが表示されます／読み込むコードを貼り付け'></textarea>"+
   "<div class='btnrow'><button class='btn ghost' id='set-copy'>コードをコピー</button><button class='btn pink' id='set-import'>このコードで読み込む</button></div>"+
-  "<h4>📁 ファイルで保存・復元（"+esc(slotName(currentSlotId))+"）</h4><p class='small'>ファイルに書き出しておけば、長いコードをコピペしなくても戻せます</p>"+
-  "<div class='btnrow'><button class='btn blue' id='set-fexport'>⬇️ ファイルに書き出す</button><label class='btn' for='set-file'>📂 ファイルから読み込む</label><input type='file' id='set-file' accept='.json,.txt,application/json,text/plain' style='display:none'></div>"+
-  "<div class='btnrow'><button class='btn ghost' id='set-fshow'>📄 中身を表示（書き出せない時）</button></div>"+
-  "<h4>🗂 かんたんバックアップ（全セーブ枠）</h4>"+
-  "<div class='btnrow'><button class='btn' id='set-bk-export' style='flex:1;min-height:56px;font-size:16px'>💾 ファイルにバックアップ</button></div>"+
-  "<div class='btnrow'><label class='btn pink' for='set-bk-file' style='flex:1;min-height:56px;font-size:16px;display:flex;align-items:center;justify-content:center'>📂 ファイルからもどす</label><input type='file' id='set-bk-file' accept='.json,application/json' style='display:none'></div>"+
-  "<h4>💾 データの保護</h4><p class='small' id='set-storage'>保存状態を確認中…</p><p class='small'>セーブは枠ごとに自動でバックアップも保存しています（直近3世代）。万一メインのセーブが読み込めない時は、バックアップから自動で復旧します。</p><p class='small'>⚠ iPhoneのSafariでタブのまま遊んでいると、しばらく開かなかった時にブラウザがデータを消してしまうことがあります。<b>ホーム画面に追加して、アイコンから開く</b>と消えにくくなります。大事なデータは、ときどき上のファイル書き出しで控えておくと、万一消えても戻せます。</p>"+
+  "<h4>💾 データの保護</h4><p class='small' id='set-storage'>保存状態を確認中…</p><p class='small'>セーブは枠ごとに自動でバックアップも保存しています（直近3世代）。万一メインのセーブが読み込めない時は、バックアップから自動で復旧します。</p><p class='small'>⚠ iPhoneのSafariでタブのまま遊んでいると、しばらく開かなかった時にブラウザがデータを消してしまうことがあります。<b>ホーム画面に追加して、アイコンから開く</b>と消えにくくなります。大事なデータは、ときどき上のかんたんバックアップでファイルに控えておくと、万一消えても戻せます。</p>"+
   "<h4>🎬 ガチャ演出</h4><p class='small'>ねがいぼしガチャの演出の長さです。「高レアだけ見る」では、ふつうの子は短く、レアな子だけじっくり見せます</p>"+
   "<div class='btnrow'><button class='btn' data-gfx='all'>ぜんぶ見る</button><button class='btn' data-gfx='rare'>高レアだけ見る</button><button class='btn' data-gfx='fast'>すぐ結果</button></div>"+
   "<h4>🎂 ねんれい</h4><div class='btnrow'>"+ageChips+"</div>"+
@@ -27752,11 +27693,8 @@ function showSettings(){
   document.getElementById("set-import").onclick=function(){ var v=document.getElementById("set-code").value; if(!v.replace(/\s+/g,"")){toast("コードを貼り付けてください");return}
     try{ var obj=parseSaveText(v); applyImportedSave(obj); toast("📲 お引っ越し完了！");
     }catch(e){ toast("コードが正しくありません"); } };
-  document.getElementById("set-fexport").onclick=function(){ downloadSaveFile(); };
   document.getElementById("set-bk-export").onclick=function(){ backupToFile(); };
-  document.getElementById("set-bk-file").onchange=function(ev){ var f=ev.target.files&&ev.target.files[0]; ev.target.value=""; if(f)importBackupFromFile(f); };
-  document.getElementById("set-fshow").onclick=function(){ if(S)saveFileShowText(buildSaveFile()); };
-  document.getElementById("set-file").onchange=function(ev){ var f=ev.target.files&&ev.target.files[0]; ev.target.value=""; if(f)importSaveFromFile(f); };
+  document.getElementById("set-bk-file").onchange=function(ev){ var f=ev.target.files&&ev.target.files[0]; ev.target.value=""; if(f)importFullBackupFromFile(f); };
   document.getElementById("set-slot-new").onclick=function(){
     if(slotMeta.slots.length>=SLOT_MAX){ toast("セーブ枠は "+SLOT_MAX+" 個までです"); return; }
     slotConfirm("🗂 新しいセーブ枠","新しい枠を作って、そちらに切り替えます。いまの枠のデータは自動で保存され、そのまま残ります。","作って切り替える",function(){ slotCreateNew(); });

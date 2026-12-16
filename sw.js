@@ -3,7 +3,7 @@
    取れたものをキャッシュへ更新する。オフライン時はキャッシュから返す。
    新しいSWが来たら即時有効化し、古いキャッシュは activate で削除する。
    このファイルはホスティング先のルート直下に置くこと（スコープがサイト全体になる）。 */
-var CACHE_NAME = "shimaenaga-pwa-v20261216b";
+var CACHE_NAME = "shimaenaga-pwa-v20261216c";
 self.addEventListener("install", function (e) { self.skipWaiting(); });
 self.addEventListener("activate", function (e) {
   e.waitUntil(
