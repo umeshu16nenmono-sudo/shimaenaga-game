@@ -109,3 +109,9 @@ jobs:
 
       - name: インラインJavaScriptの構文検査（第2段階）
         run: python3 .github/scripts/check-inline-js.py index.html
+      
+      - name: PWA検査処理自体のテスト（第3段階）
+        run: python3 .github/scripts/test_check_pwa.py
+
+      - name: PWA設定・素材の整合性検査（第3段階）
+        run: python3 .github/scripts/check-pwa.py .
