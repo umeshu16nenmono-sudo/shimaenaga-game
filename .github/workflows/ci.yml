@@ -1,0 +1,105 @@
+name: CI
+
+# 自動検査の第一段階。
+# 必須ファイルの存在・manifestのJSON構文・index.htmlのサイズ・HTMLの基本構造だけを確認する。
+# ゲームの動作（プレイ・セーブ・表示・操作）を検証するものではない。
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 基本検査
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: チェックアウト
+        uses: actions/checkout@v4
+
+      - name: 必須ファイルの存在確認
+        run: |
+          missing=0
+          for f in \
+            index.html \
+            manifest.webmanifest \
+            sw.js \
+            README.txt \
+            icon-192.png \
+            icon-512.png \
+            apple-touch-icon.png \
+            AI_TEAM/MASTER_RULES.md \
+            AI_TEAM/GAME_BIBLE.md
+          do
+            if [ -f "$f" ]; then
+              echo "OK: $f"
+            else
+              echo "::error file=$f::必須ファイルがありません: $f"
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "必須ファイルの確認に失敗しました"
+            exit 1
+          fi
+
+      - name: manifest.webmanifest のJSON構文検査
+        run: |
+          python3 -m json.tool manifest.webmanifest > /dev/null
+          echo "OK: manifest.webmanifest は正しいJSONです"
+
+      - name: sw.js の存在と構文確認
+        run: |
+          test -f sw.js
+          node --check sw.js
+          echo "OK: sw.js が存在し、JavaScript構文に問題ありません"
+
+      - name: index.html の存在とサイズ確認（100MB未満）
+        run: |
+          test -f index.html
+          size=$(stat -c%s index.html)
+          limit=$((100 * 1024 * 1024))
+          echo "index.html: ${size} bytes"
+          if [ "$size" -ge "$limit" ]; then
+            echo "::error file=index.html::index.html が100MB以上あります (${size} bytes)"
+            exit 1
+          fi
+          echo "OK: index.html は100MB未満です"
+
+      - name: HTMLの基本的な構文チェック
+        run: |
+          # index.html は約85MBの単一ファイルのため、全体をDOM化せず
+          # 先頭・末尾と主要タグの有無だけを軽く確認する。
+          # タグの対応や表示・動作までは検証しない。
+          python3 - <<'PY'
+          import sys
+
+          path = "index.html"
+          with open(path, "rb") as f:
+              head = f.read(8192).decode("utf-8", errors="ignore").lower()
+              f.seek(0, 2)
+              total = f.tell()
+              f.seek(max(0, total - 8192))
+              tail = f.read().decode("utf-8", errors="ignore").lower()
+
+          errors = []
+          if "<!doctype html" not in head and "<html" not in head:
+              errors.append("先頭に <!DOCTYPE html> も <html> もありません")
+          if "<head" not in head:
+              errors.append("先頭付近に <head> がありません")
+          if "</html>" not in tail:
+              errors.append("末尾に </html> がありません（ファイルが途中で切れている可能性）")
+          if "</body>" not in tail:
+              errors.append("末尾に </body> がありません")
+
+          if errors:
+              for e in errors:
+                  print(f"::error file={path}::{e}")
+              sys.exit(1)
+          print("OK: HTMLの基本構造（doctype/html/head/bodyの開閉）を確認しました")
+          PY
