@@ -18,3 +18,12 @@
 - 変更は作業ブランチで行い、Pull Request で提出する。main へ直接変更しない。
 - 既存ゲームの動作を変更する場合は、変更前後の確認方法を添える。
 - 記録は日付を付ける。古い記録を現在の確定情報として扱わない。
+
+## 情報共有システム（2027-01-01追加）
+
+- 対象ゲームは ROGUELIKE / SUGOROKU / SHIMAENAGA_PWA に分離する。入口は PROJECT_INDEX.md。
+- 指示は毎回原文記録し、原文と解釈を分ける。原文は変更・削除しない。
+- 確定仕様・検討案・ChatGPT提案を区別する。実装済みと実画面検証済みを別状態にする。
+- ChatGPT相談は設計・大きな変更・レビュー時。手順は PROTOCOL/AI_HANDOFF.md、決定の扱いは PROTOCOL/DECISION_RULES.md、形式とID採番は PROTOCOL/FILE_SCHEMA.md。
+- 保存前に最新取得し競合を検出する。失敗を成功扱いしない。ChatGPT提案を自動で確定仕様にしない。大きな仕様変更はユーザー承認を取る。
+- 旧構成（DESIGN/ TASKS/ REVIEWS/ GAME_BIBLE.md CHANGELOG.md）は削除せず残す。
