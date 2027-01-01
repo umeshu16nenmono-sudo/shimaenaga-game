@@ -103,3 +103,9 @@ jobs:
               sys.exit(1)
           print("OK: HTMLの基本構造（doctype/html/head/bodyの開閉）を確認しました")
           PY
+
+      - name: 抽出処理自体のテスト（第2段階）
+        run: python3 .github/scripts/test_check_inline_js.py
+
+      - name: インラインJavaScriptの構文検査（第2段階）
+        run: python3 .github/scripts/check-inline-js.py index.html
