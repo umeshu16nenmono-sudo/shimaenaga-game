@@ -115,3 +115,41 @@ jobs:
 
       - name: PWA設定・素材の整合性検査（第3段階）
         run: python3 .github/scripts/check-pwa.py .
+
+  browser-smoke:
+    name: ブラウザ起動検査
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: チェックアウト
+        uses: actions/checkout@v4
+
+      - name: Node.jsのセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: .github/browser-tests/package-lock.json
+
+      - name: 依存関係のインストール
+        working-directory: .github/browser-tests
+        run: npm ci
+
+      - name: Chromiumのインストール
+        working-directory: .github/browser-tests
+        run: npx playwright install --with-deps chromium
+
+      - name: Chromium起動検査（第4段階）
+        working-directory: .github/browser-tests
+        run: npm test
+
+      - name: 失敗時の結果保存
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-smoke-test-results
+          path: .github/browser-tests/test-results
+          retention-days: 7
