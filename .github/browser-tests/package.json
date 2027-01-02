@@ -1,0 +1,1 @@
+{"description":"Playwright Chromium起動検査（第4段階）。ゲーム本体には一切触れない。","devDependencies":{"@playwright/test":"1.66.1"},"name":"shimaenaga-browser-smoke-tests","private":true,"scripts":{"test":"playwright test"},"version":"0.1.0"}
